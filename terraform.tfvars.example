@@ -1,0 +1,10 @@
+monitoring_folder_id          = "<folder_id>"
+monitoring_organization_id    = "<organization_id>"
+monitoring_billing_account_id = ""
+monium_cluster               = "default"
+monium_service               = "quota-monitor"
+
+# By default Terraform creates the Monium API key and its Lockbox secret.
+# To reuse an existing key, specify its Lockbox secret and entry name.
+# monium_api_key_secret_id = "<lockbox-secret-id>"
+# monium_api_key_secret_entry = "MONIUM_API_KEY"
