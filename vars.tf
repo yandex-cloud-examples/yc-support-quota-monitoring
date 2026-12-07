@@ -35,3 +35,15 @@ variable "monium_service" {
     error_message = "Use letters, digits, dots, underscores or hyphens; start with a letter or digit."
   }
 }
+
+variable "monium_api_key_secret_id" {
+  type        = string
+  description = "Optional existing Lockbox secret ID. When omitted, Terraform creates the secret and the API key."
+  default     = null
+}
+
+variable "monium_api_key_secret_entry" {
+  type        = string
+  description = "Entry name in the current Lockbox secret version containing the raw Monium API key"
+  default     = "MONIUM_API_KEY"
+}

@@ -44,6 +44,18 @@ def api_request(url: str, headers: Dict, params: Optional[Dict] = None) -> Optio
         response.raise_for_status()
         return response.json()
     except requests.exceptions.RequestException as e:
+        if (
+            url == API_ENDPOINTS["quota_limits"]
+            and e.response is not None
+            and e.response.status_code == 404
+            and params
+            and "pageToken" not in params
+        ):
+            print(
+                f"Пропускаем квоты: {params.get('resource.type')} "
+                f"{params.get('resource.id')}, service={params.get('service')}: HTTP 404"
+            )
+            return {"quotaLimits": []}
         error_message = f"API ошибка ({url}): {e}"
         if hasattr(e, 'response') and e.response is not None:
             try:
@@ -159,7 +171,7 @@ def send_monium_data(metrics: List[Dict], headers: Dict):
         response = requests.post(
             API_ENDPOINTS["monium"],
             headers={
-                **headers,
+                "Authorization": f"Api-Key {os.environ['MONIUM_API_KEY']}",
                 "Content-Type": "application/x-protobuf",
                 "Accept": "application/x-protobuf",
                 "x-monium-project": MONIUM_PROJECT,
@@ -169,6 +181,7 @@ def send_monium_data(metrics: List[Dict], headers: Dict):
             data=payload.SerializeToString(),
             timeout=30,
         )
+
         response.raise_for_status()
         result = ExportMetricsServiceResponse.FromString(response.content)
         if result.partial_success.rejected_data_points:

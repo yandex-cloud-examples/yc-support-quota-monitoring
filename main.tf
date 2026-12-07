@@ -46,10 +46,46 @@ resource "yandex_organizationmanager_organization_iam_binding" "quota-monitor-sa
   ]
 }
 
+locals {
+  create_monium_api_key = var.monium_api_key_secret_id == null
+  monium_secret_id      = local.create_monium_api_key ? yandex_lockbox_secret.monium[0].id : var.monium_api_key_secret_id
+  monium_version_id     = local.create_monium_api_key ? yandex_iam_service_account_api_key.monium[0].output_to_lockbox_version_id : data.yandex_lockbox_secret.monium_api_key[0].current_version[0].id
+}
+
+resource "yandex_lockbox_secret" "monium" {
+  count     = local.create_monium_api_key ? 1 : 0
+  name      = "quota-monitor-monium-api-key"
+  folder_id = var.monitoring_folder_id
+}
+
+resource "yandex_iam_service_account_api_key" "monium" {
+  count              = local.create_monium_api_key ? 1 : 0
+  service_account_id = yandex_iam_service_account.quota_monitor_sa.id
+  description        = "Quota monitor metrics export to Monium"
+  scopes             = ["yc.monium.metrics.write"]
+
+  output_to_lockbox {
+    secret_id            = yandex_lockbox_secret.monium[0].id
+    entry_for_secret_key = var.monium_api_key_secret_entry
+  }
+}
+
+data "yandex_lockbox_secret" "monium_api_key" {
+  count     = local.create_monium_api_key ? 0 : 1
+  secret_id = var.monium_api_key_secret_id
+}
+
+resource "yandex_lockbox_secret_iam_member" "quota_monitor_reader" {
+  secret_id = local.monium_secret_id
+  role      = "lockbox.payloadViewer"
+  member    = "serviceAccount:${yandex_iam_service_account.quota_monitor_sa.id}"
+}
+
 resource "yandex_function" "quota_monitor_function" {
   depends_on = [
     yandex_resourcemanager_folder_iam_binding.quota-monitor-sa-monitoring,
     yandex_organizationmanager_organization_iam_binding.quota-monitor-sa-quota-manager,
+    yandex_lockbox_secret_iam_member.quota_monitor_reader,
   ]
   name        = "quotamonitor"
   description = "Quota monitoring serverless function"
@@ -67,6 +103,13 @@ resource "yandex_function" "quota_monitor_function" {
   memory             = 128
   user_hash          = data.archive_file.quota_monitor.output_base64sha256
 
+  secrets {
+    id                   = local.monium_secret_id
+    version_id           = local.monium_version_id
+    key                  = var.monium_api_key_secret_entry
+    environment_variable = "MONIUM_API_KEY"
+  }
+
   content {
     zip_filename = data.archive_file.quota_monitor.output_path
   }
@@ -83,19 +126,25 @@ resource "yandex_function_iam_binding" "quota_monitor_function_iam" {
   ]
 }
 
-resource "yandex_function_trigger" "quota_monitor_function_trigger" {
+resource "yandex_serverless_triggers" "quota_monitor_function_trigger" {
   depends_on = [yandex_function_iam_binding.quota_monitor_function_iam]
-  name       = "quotamonitortrigger"
-  folder_id  = var.monitoring_folder_id
-  timer {
-    cron_expression = "*/30 * ? * * *"
+
+  name      = "quotamonitortrigger"
+  folder_id = var.monitoring_folder_id
+
+  source = {
+    timer = {
+      cron_expression = "*/30 * ? * * *"
+    }
   }
 
-  function {
-    id                 = yandex_function.quota_monitor_function.id
-    service_account_id = yandex_iam_service_account.quota_monitor_sa.id
-    tag                = "$latest"
-  }
+  action = [{
+    invoke_function = {
+      function_id        = yandex_function.quota_monitor_function.id
+      function_tag       = "$latest"
+      service_account_id = yandex_iam_service_account.quota_monitor_sa.id
+    }
+  }]
 }
 
 resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {

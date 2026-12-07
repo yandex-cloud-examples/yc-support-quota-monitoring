@@ -18,11 +18,12 @@ with patch.dict(os.environ, {
 
 def response(payload=None, content=b"", status=200):
     result = Mock()
+    result.status_code = status
     result.json.return_value = payload
     result.content = content
     result.text = str(payload)
     if status >= 400:
-        result.raise_for_status.side_effect = requests.HTTPError(str(status))
+        result.raise_for_status.side_effect = requests.HTTPError(str(status), response=result)
     return result
 
 
@@ -50,6 +51,7 @@ def decode_points(body):
     ]
 
 
+@patch.dict(os.environ, {"MONIUM_API_KEY": "test-monium-key"})
 class MoniumExportTests(unittest.TestCase):
     @patch.object(index.requests, "post", return_value=response())
     def test_sends_protobuf_gauges_with_routing_and_point_labels(self, post):
@@ -61,7 +63,7 @@ class MoniumExportTests(unittest.TestCase):
         kwargs = post.call_args.kwargs
         self.assertEqual(url, "https://ingest.monium.yandex.cloud/otlp/v1/metrics")
         self.assertEqual(kwargs["headers"], {
-            "Authorization": "Bearer test-token",
+            "Authorization": "Api-Key test-monium-key",
             "Content-Type": "application/x-protobuf",
             "Accept": "application/x-protobuf",
             "x-monium-project": "folder__test-folder",
@@ -194,24 +196,29 @@ class CollectionTests(unittest.TestCase):
             params = kwargs.get("params", {})
             if url == index.METADATA_URL:
                 return response({"access_token": "test-token"})
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-token")
             if url == index.API_ENDPOINTS["organizations"]:
                 return response({"organizations": [{"id": "org-1"}]})
             if url == index.API_ENDPOINTS["clouds"]:
                 return response({"clouds": [{"id": "cloud-1"}]})
             if url == index.API_ENDPOINTS["quota_services"]:
-                self.assertIn("resourceType", params)
+                if params["resourceType"] == "organization-manager.organization":
+                    return response({"services": [{"id": "video"}, {"id": "test-service"}]})
                 return response({"services": [{"id": "test-service"}]})
             if url == index.API_ENDPOINTS["quota_limits"]:
+                if params["service"] == "video":
+                    return response(status=404)
                 self.assertEqual(params["service"], "test-service")
                 return response({"quotaLimits": [{"quotaId": "test.count", "usage": 3, "limit": 10}]})
             self.fail(f"Unexpected API request: {url}")
 
         get.side_effect = cloud_api
-        with patch.dict(os.environ, {"BILLING_ID": " billing-1, "}), patch.object(
+        with patch.dict(os.environ, {"BILLING_ID": " billing-1, ", "MONIUM_API_KEY": "test-monium-key"}), patch.object(
             index.requests, "post", return_value=response()
         ) as post:
             result = index.handler({}, None)
         self.assertEqual(result["statusCode"], 200)
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Api-Key test-monium-key")
         points = decode_points(post.call_args.kwargs["data"])
         self.assertEqual(len(points), 6)
         identities = set()
@@ -225,6 +232,7 @@ class HandlerFailureTests(unittest.TestCase):
     @patch.object(index, "get_iam_token", return_value="test-token")
     @patch.object(index, "collect_metrics", return_value=[metric()])
     @patch.object(index.requests, "post")
+    @patch.dict(os.environ, {"MONIUM_API_KEY": "test-monium-key"})
     def test_transport_protocol_and_partial_failures_return_500(self, post, collect, token):
         partial = ExportMetricsServiceResponse()
         partial.partial_success.rejected_data_points = 1
@@ -235,10 +243,14 @@ class HandlerFailureTests(unittest.TestCase):
         ]
         for reply in cases:
             with self.subTest(reply=reply):
+                post.reset_mock()
                 post.return_value = reply
                 self.assertEqual(index.handler({}, None)["statusCode"], 500)
+                post.assert_called_once()
+        post.reset_mock()
         post.side_effect = requests.Timeout("write timed out")
         self.assertEqual(index.handler({}, None)["statusCode"], 500)
+        post.assert_called_once()
 
     @patch.object(index, "get_iam_token", return_value="test-token")
     @patch.object(index.requests, "get", return_value=response(status=403))
