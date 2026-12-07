@@ -1,14 +1,35 @@
+locals {
+  monium_project  = "folder__${var.monitoring_folder_id}"
+  monium_selector = "{project=\"${local.monium_project}\", cluster=\"${var.monium_cluster}\", service=\"${var.monium_service}\", name=\"quota.*\"}"
+}
+
+# Cloud Functions installs requirements.txt when building the function version.
+data "archive_file" "quota_monitor" {
+  type        = "zip"
+  output_path = "${path.module}/quota-monitor.zip"
+
+  source {
+    filename = "index.py"
+    content  = file("${path.module}/index.py")
+  }
+
+  source {
+    filename = "requirements.txt"
+    content  = file("${path.module}/requirements.txt")
+  }
+}
+
 resource "yandex_iam_service_account" "quota_monitor_sa" {
   name        = "quota-monitor-sa"
   description = "service account for quota monitoring function"
-  folder_id = var.monitoring_folder_id
+  folder_id   = var.monitoring_folder_id
 }
 
 resource "yandex_resourcemanager_folder_iam_binding" "quota-monitor-sa-monitoring" {
   depends_on = [yandex_iam_service_account.quota_monitor_sa]
-  folder_id = var.monitoring_folder_id
+  folder_id  = var.monitoring_folder_id
 
-  role = "monitoring.editor"
+  role = "monium.metrics.writer"
 
   members = [
     "serviceAccount:${yandex_iam_service_account.quota_monitor_sa.id}",
@@ -26,29 +47,34 @@ resource "yandex_organizationmanager_organization_iam_binding" "quota-monitor-sa
 }
 
 resource "yandex_function" "quota_monitor_function" {
-  name               = "quotamonitor"
-  description        = "Quota monitoring serverless function"
-  entrypoint		 = "index.handler"
-  folder_id = var.monitoring_folder_id
+  depends_on = [
+    yandex_resourcemanager_folder_iam_binding.quota-monitor-sa-monitoring,
+    yandex_organizationmanager_organization_iam_binding.quota-monitor-sa-quota-manager,
+  ]
+  name        = "quotamonitor"
+  description = "Quota monitoring serverless function"
+  entrypoint  = "index.handler"
+  folder_id   = var.monitoring_folder_id
   environment = {
-    FOLDER_ID = var.monitoring_folder_id
-	BILLING_ID = var.monitoring_billing_account_id
+    FOLDER_ID      = var.monitoring_folder_id
+    BILLING_ID     = var.monitoring_billing_account_id
+    MONIUM_CLUSTER = var.monium_cluster
+    MONIUM_SERVICE = var.monium_service
   }
-  execution_timeout  = "30"
+  execution_timeout  = "60"
   service_account_id = yandex_iam_service_account.quota_monitor_sa.id
   runtime            = "python312"
-  memory 			 = 128
-  user_hash			 = ""
-  
+  memory             = 128
+  user_hash          = data.archive_file.quota_monitor.output_base64sha256
+
   content {
-    zip_filename = "quota-monitor.zip"
+    zip_filename = data.archive_file.quota_monitor.output_path
   }
- 
-  
+
 }
 
 resource "yandex_function_iam_binding" "quota_monitor_function_iam" {
-  depends_on = [yandex_function.quota_monitor_function]
+  depends_on  = [yandex_function.quota_monitor_function]
   function_id = yandex_function.quota_monitor_function.id
   role        = "serverless.functions.invoker"
 
@@ -59,28 +85,28 @@ resource "yandex_function_iam_binding" "quota_monitor_function_iam" {
 
 resource "yandex_function_trigger" "quota_monitor_function_trigger" {
   depends_on = [yandex_function_iam_binding.quota_monitor_function_iam]
-  name        = "quotamonitortrigger"
-  folder_id = var.monitoring_folder_id
+  name       = "quotamonitortrigger"
+  folder_id  = var.monitoring_folder_id
   timer {
     cron_expression = "*/30 * ? * * *"
   }
-  
+
   function {
-    id = yandex_function.quota_monitor_function.id
-	service_account_id = yandex_iam_service_account.quota_monitor_sa.id
-	tag = "$latest"
+    id                 = yandex_function.quota_monitor_function.id
+    service_account_id = yandex_iam_service_account.quota_monitor_sa.id
+    tag                = "$latest"
   }
 }
 
 resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
-  name        = ""
+  name        = "quota-monitor-clouds"
   description = "Dashboard for monitoring Clouds quota usage"
   title       = "Quota monitor (Clouds)"
-  folder_id = var.monitoring_folder_id
+  folder_id   = var.monitoring_folder_id
 
   parametrization {
-    selectors = "{cloud_id=\"*\"}"
-    
+    selectors = local.monium_selector
+
     parameters {
       id          = "cloud_id"
       title       = "Cloud ID"
@@ -88,12 +114,12 @@ resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
       hidden      = false
       label_values {
         label_key       = "cloud_id"
-        selectors       = "{}"
+        selectors       = local.monium_selector
         multiselectable = false
         default_values  = []
       }
     }
-    
+
     parameters {
       id          = "service"
       title       = "Service"
@@ -101,7 +127,7 @@ resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
       hidden      = false
       label_values {
         label_key       = "_service"
-        selectors       = "{}"
+        selectors       = local.monium_selector
         multiselectable = false
         default_values  = []
       }
@@ -115,58 +141,60 @@ resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
       chart_id       = "quotas_chart"
       display_legend = false
       freeze         = "FREEZE_DURATION_UNSPECIFIED"
-      
+
       queries {
         downsampling {
           disabled         = true
           gap_filling      = "GAP_FILLING_UNSPECIFIED"
           grid_aggregation = "GRID_AGGREGATION_UNSPECIFIED"
         }
-        
+
         target {
           query     = <<-EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}",
-              service = "custom",
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
               _service = "{{service}}",
               cloud_id = "{{cloud_id}}",
-			  _quota_name = "*",
-			  _quota_type = "value"
+              _quota_name = "*",
+              _quota_type = "value"
             },
-			"Value: {{_quota_name}}")
+            "Value: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
 
         }
-        
+
         target {
           query     = <<-EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}",
-              service = "custom",
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
               _service = "{{service}}",
               cloud_id = "{{cloud_id}}",
-			  _quota_name = "*",
-			  _quota_type = "limit"
+              _quota_name = "*",
+              _quota_type = "limit"
             },
-			"Limit: {{_quota_name}}")
+            "Limit: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
 
         }
       }
-      
+
       visualization_settings {
         type        = "VISUALIZATION_TYPE_LINE"
         interpolate = "INTERPOLATE_LINEAR"
         aggregation = "SERIES_AGGREGATION_AVG"
         normalize   = false
         show_labels = false
-        
 
-        
         yaxis_settings {
           left {
             type        = "YAXIS_TYPE_LINEAR"
@@ -178,10 +206,9 @@ resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
           }
         }
       }
-      
-      
+
     }
-    
+
     position {
       x = 0
       y = 0
@@ -192,14 +219,14 @@ resource "yandex_monitoring_dashboard" "quota_monitor_clouds" {
 }
 
 resource "yandex_monitoring_dashboard" "quota_monitor_billing" {
-  name        = ""
+  name        = "quota-monitor-billing"
   description = "Dashboard for monitoring billing accounts quota usage"
   title       = "Quota monitor (Billing)"
-  folder_id = var.monitoring_folder_id
+  folder_id   = var.monitoring_folder_id
 
   parametrization {
-    selectors = "{billing_account_id=\"*\"}"
-    
+    selectors = local.monium_selector
+
     parameters {
       id          = "billing_account_id"
       title       = "Billing Account ID"
@@ -207,7 +234,7 @@ resource "yandex_monitoring_dashboard" "quota_monitor_billing" {
       hidden      = false
       label_values {
         label_key       = "billing_account_id"
-        selectors       = "{}"
+        selectors       = local.monium_selector
         multiselectable = false
         default_values  = []
       }
@@ -221,52 +248,56 @@ resource "yandex_monitoring_dashboard" "quota_monitor_billing" {
       chart_id       = "billing_quotas_chart"
       display_legend = false
       freeze         = "FREEZE_DURATION_UNSPECIFIED"
-      
+
       queries {
         downsampling {
           disabled         = true
           gap_filling      = "GAP_FILLING_UNSPECIFIED"
           grid_aggregation = "GRID_AGGREGATION_UNSPECIFIED"
         }
-        
+
         target {
           query     = <<-EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}",
-              service = "custom",
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
               billing_account_id = "{{billing_account_id}}",
-			  _quota_name = "*",
-			  _quota_type = "value"
-            }, 
-			"Value: {{_quota_name}}")
+              _quota_name = "*",
+              _quota_type = "value"
+            },
+            "Value: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
-        
+
         target {
           query     = <<-EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}",
-              service = "custom",
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
               billing_account_id = "{{billing_account_id}}",
-			  _quota_name = "*",
-			  _quota_type = "limit"
-            }, 
-			"Limit: {{_quota_name}}")
+              _quota_name = "*",
+              _quota_type = "limit"
+            },
+            "Limit: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
       }
-      
+
       visualization_settings {
         type        = "VISUALIZATION_TYPE_LINE"
         interpolate = "INTERPOLATE_LINEAR"
         aggregation = "SERIES_AGGREGATION_AVG"
         normalize   = false
         show_labels = false
-        
+
         yaxis_settings {
           left {
             type        = "YAXIS_TYPE_LINEAR"
@@ -278,9 +309,9 @@ resource "yandex_monitoring_dashboard" "quota_monitor_billing" {
           }
         }
       }
-      
+
     }
-    
+
     position {
       x = 0
       y = 0
@@ -291,22 +322,22 @@ resource "yandex_monitoring_dashboard" "quota_monitor_billing" {
 }
 
 resource "yandex_monitoring_dashboard" "quota_monitor_organization_manager" {
-  name        = ""
-  description = "Dashboard for monitoring Orginization Manager quota usage"
-  title       = "Quota monitor (Orginization Manager)"
-  folder_id = var.monitoring_folder_id
-  
-   parametrization {
-    selectors = "{org_id=\"*\"}"
-    
+  name        = "quota-monitor-organization"
+  description = "Dashboard for monitoring Organization Manager quota usage"
+  title       = "Quota monitor (Organization Manager)"
+  folder_id   = var.monitoring_folder_id
+
+  parametrization {
+    selectors = local.monium_selector
+
     parameters {
-      id          = "organizaion_id"
+      id          = "organization_id"
       title       = "Organization ID"
       description = "Select organization to monitor"
       hidden      = false
       label_values {
         label_key       = "org_id"
-        selectors       = "{}"
+        selectors       = local.monium_selector
         multiselectable = false
         default_values  = []
       }
@@ -320,56 +351,58 @@ resource "yandex_monitoring_dashboard" "quota_monitor_organization_manager" {
       chart_id       = "resource_manager_chart"
       display_legend = false
       freeze         = "FREEZE_DURATION_UNSPECIFIED"
-      
+
       queries {
         downsampling {
           disabled         = true
           gap_filling      = "GAP_FILLING_UNSPECIFIED"
           grid_aggregation = "GRID_AGGREGATION_UNSPECIFIED"
         }
-        
+
         target {
           query     = <<EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}", 
-              service = "custom", 
-              org_id = "{{organizaion_id}}", 
-              _service = "resource-manager", 
-			  _quota_name = "*",
-			  _quota_type = "value"
-            }, 
-			"Value: {{_quota_name}}")
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
+              org_id = "{{organization_id}}",
+              _service = "resource-manager",
+              _quota_name = "*",
+              _quota_type = "value"
+            },
+            "Value: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
-        
+
         target {
           query     = <<EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}", 
-              service = "custom", 
-              org_id = "{{organizaion_id}}", 
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
+              org_id = "{{organization_id}}",
               _service = "resource-manager",
-			  _quota_name = "*",
-			  _quota_type = "limit"
-            }, 
-			"Limit: {{_quota_name}}")
+              _quota_name = "*",
+              _quota_type = "limit"
+            },
+            "Limit: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
       }
-      
+
       visualization_settings {
         type        = "VISUALIZATION_TYPE_LINE"
         interpolate = "INTERPOLATE_LINEAR"
         aggregation = "SERIES_AGGREGATION_AVG"
         normalize   = false
         show_labels = false
-        
-    
-        
+
         yaxis_settings {
           left {
             type        = "YAXIS_TYPE_LINEAR"
@@ -381,9 +414,9 @@ resource "yandex_monitoring_dashboard" "quota_monitor_organization_manager" {
           }
         }
       }
-      
+
     }
-    
+
     position {
       x = 0
       y = 0
@@ -399,55 +432,58 @@ resource "yandex_monitoring_dashboard" "quota_monitor_organization_manager" {
       chart_id       = "org_manager_chart"
       display_legend = false
       freeze         = "FREEZE_DURATION_UNSPECIFIED"
-      
+
       queries {
         downsampling {
           disabled         = true
           gap_filling      = "GAP_FILLING_UNSPECIFIED"
           grid_aggregation = "GRID_AGGREGATION_UNSPECIFIED"
         }
-        
+
         target {
           query     = <<EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}", 
-              service = "custom", 
-              org_id = "{{organizaion_id}}", 
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
+              org_id = "{{organization_id}}",
               _service = "organization-manager",
-			  _quota_name = "*",
-			  _quota_type = "value"
-            }, 
-			"Value: {{_quota_name}}")
+              _quota_name = "*",
+              _quota_type = "value"
+            },
+            "Value: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
-        
+
         target {
           query     = <<EOT
-            alias("*"{
-              folderId = "${var.monitoring_folder_id}", 
-              service = "custom", 
-              org_id = "{{organizaion_id}}", 
+            alias({
+              project = "${local.monium_project}",
+              cluster = "${var.monium_cluster}",
+              name = "quota.*",
+              service = "${var.monium_service}",
+              org_id = "{{organization_id}}",
               _service = "organization-manager",
-			  _quota_name = "*",
-			  _quota_type = "limit"
+              _quota_name = "*",
+              _quota_type = "limit"
             },
-			"Limit: {{_quota_name}}")
+            "Limit: {{_quota_name}}")
           EOT
-		  text_mode = false
+          text_mode = true
           hidden    = false
         }
       }
-      
+
       visualization_settings {
         type        = "VISUALIZATION_TYPE_LINE"
         interpolate = "INTERPOLATE_LINEAR"
         aggregation = "SERIES_AGGREGATION_AVG"
         normalize   = false
         show_labels = false
-        
-        
+
         yaxis_settings {
           left {
             type        = "YAXIS_TYPE_LINEAR"
@@ -459,10 +495,9 @@ resource "yandex_monitoring_dashboard" "quota_monitor_organization_manager" {
           }
         }
       }
-      
 
     }
-    
+
     position {
       x = 0
       y = 15

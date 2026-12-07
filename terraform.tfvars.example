@@ -1,0 +1,5 @@
+monitoring_folder_id          = "<folder_id>"
+monitoring_organization_id    = "<organization_id>"
+monitoring_billing_account_id = ""
+monium_cluster               = "default"
+monium_service               = "quota-monitor"
